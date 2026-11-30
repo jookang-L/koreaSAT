@@ -1,0 +1,13 @@
+# 원본 엑셀에는 학생 개인정보가 있어요. 절대 GitHub에 올리지 마세요.
+*.xlsx
+*.xls
+*.csv
+~$*
+수강생명렬/
+
+# 검증용 평문 데이터 (build_data.py --dump-json)
+*.json
+
+# 로컬 도구
+__pycache__/
+.claude/
