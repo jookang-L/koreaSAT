@@ -69,6 +69,8 @@ pip install openpyxl cryptography fonttools brotli
 - **시간표 약어 추가:** 새 과목이 생기면 `tools/build_data.py`의 `ABBR`에
   `"약어": "교과명"`을 추가
 - **프로그램 이름 표기 차이:** `PROGRAM_ALIASES` (예: 티블렌딩 → 티블랜딩)
+- **디자인(css/js)을 고쳤을 때:** `docs/index.html`의 `style.css?v=3`, `app.js?v=3` 숫자를
+  하나 올려 주세요. 그래야 선생님들 브라우저에 남아 있는 옛 파일 대신 새 파일을 받아요.
 
 ## 내 컴퓨터에서 미리 보기
 

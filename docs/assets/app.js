@@ -274,8 +274,8 @@
   }
 
   function footer() {
-    const at = S.data && S.data.generatedAt ? `데이터 기준 ${esc(S.data.generatedAt)} · ` : '';
-    return `<footer class="foot">${at}글꼴 에이투지체 (SIL OFL 1.1)</footer>`;
+    if (!S.data || !S.data.generatedAt) return '';
+    return `<footer class="foot">데이터 기준 ${esc(S.data.generatedAt)}</footer>`;
   }
 
   const loading = document.createElement('div');
@@ -397,7 +397,7 @@
             <p class="hud-meta">${t.slots.length ? `3학년 수업 주 ${t.slots.length}시간 · ${esc(t.subjects.join(' · '))}` : '이번 학기 3학년 수업이 없어요'}</p>
           </div>
           <div class="hud-actions">
-            <button class="px btn blue sm" type="button" data-action="change">${icon('swap', 2)}선생님 변경</button>
+            <button class="px btn blue sm" type="button" data-action="change" aria-label="선생님 변경">${icon('swap', 2)}<span><span class="hide-sm">선생님 </span>변경</span></button>
           </div>
         </div>
       </header>
@@ -446,7 +446,7 @@
         <div class="win-body">
           <div class="stats">
             <div class="px stat"><b>${st.classes}</b><span>3학년 수업</span></div>
-            <div class="px stat hot"><b>${st.uniq}</b><span>프로그램 참여 학생</span></div>
+            <div class="px stat hot"><b>${st.uniq}</b><span><span class="hide-sm">프로그램 </span>참여 학생</span></div>
             <div class="px stat"><b>${progs.length}</b><span>운영 프로그램</span></div>
           </div>
           ${progs.length
