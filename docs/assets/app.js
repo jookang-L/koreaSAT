@@ -12,7 +12,7 @@
     set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* 무시 */ } },
     del(k) { try { localStorage.removeItem(k); } catch (e) { /* 무시 */ } },
   };
-  const KEYS = { pw: 'arcade.pw', teacher: 'arcade.teacher', mode: 'arcade.mode', only: 'arcade.only' };
+  const KEYS = { pw: 'arcade.pw', teacher: 'arcade.teacher', mode: 'arcade.mode', only: 'arcade.only', live: 'arcade.live' };
 
   const app = document.getElementById('app');
   const DOW = ['일', '월', '화', '수', '목', '금', '토'];
@@ -130,16 +130,42 @@
 
   /* ---------- 암호 해제 ---------- */
   const b64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+  function toB64(bytes) {
+    let s = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(s);
+  }
   async function decrypt(pw) {
     const enc = window.ARCADE_DATA;
     const te = new TextEncoder();
     const base = await crypto.subtle.importKey('raw', te.encode(pw), 'PBKDF2', false, ['deriveKey']);
     const key = await crypto.subtle.deriveKey(
       { name: 'PBKDF2', salt: b64(enc.salt), iterations: enc.iter, hash: 'SHA-256' },
-      base, { name: 'AES-GCM', length: 256 }, false, ['decrypt'],
+      base, { name: 'AES-GCM', length: 256 }, false, ['decrypt', 'encrypt'],
     );
     const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64(enc.iv) }, key, b64(enc.ct));
-    return JSON.parse(new TextDecoder().decode(plain));
+    return { data: JSON.parse(new TextDecoder().decode(plain)), key };
+  }
+
+  /* 실시간 명단 저장본: 이 기기에서 마지막으로 성공한 명단을 같은 비밀번호로 암호화해 보관 */
+  async function saveLiveCache(programs, at) {
+    try {
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const body = new TextEncoder().encode(JSON.stringify({ programs, at }));
+      const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, S.key, body));
+      store.set(KEYS.live, JSON.stringify({ salt: window.ARCADE_DATA.salt, iv: toB64(iv), ct: toB64(ct) }));
+    } catch (e) { /* 저장 실패는 무시 */ }
+  }
+  async function loadLiveCache() {
+    try {
+      const raw = JSON.parse(store.get(KEYS.live) || 'null');
+      if (!raw || raw.salt !== window.ARCADE_DATA.salt) return null; // 데이터를 새로 빌드하면 옛 저장본은 버림
+      const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64(raw.iv) }, S.key, b64(raw.ct));
+      const v = JSON.parse(new TextDecoder().decode(pt));
+      return v && v.programs && v.at ? v : null;
+    } catch (e) {
+      return null;
+    }
   }
 
   /* ---------- 상태 ---------- */
@@ -150,6 +176,12 @@
     date: null,
     only: store.get(KEYS.only) === '1',
     scrollTo: null,
+    key: null,          // 암호 키 (저장본 암호화에 사용)
+    bundled: null,      // GitHub에 올라간 프로그램 명단
+    source: null,       // 지금 보여주는 명단: { kind: 'bundled' | 'cache' | 'live', at }
+    live: null,         // 실시간 상태: { state: 'off' | 'loading' | 'ok' | 'fail', at, error, issues }
+    liveBusy: false,
+    lastLiveTry: 0,
   };
   let D = null; // 데이터에서 미리 계산한 값
 
@@ -275,7 +307,134 @@
 
   function footer() {
     if (!S.data || !S.data.generatedAt) return '';
-    return `<footer class="foot">데이터 기준 ${esc(S.data.generatedAt)}</footer>`;
+    return `<footer class="foot">데이터 기준 ${esc(S.data.generatedAt)}${issuesBox()}</footer>`;
+  }
+
+  /* ---------- 실시간 명단 (구글 시트 '학생명단출석부') ---------- */
+  function fmtWhen(ms) {
+    if (!ms) return '';
+    const d = new Date(ms);
+    const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    return d.toDateString() === new Date().toDateString() ? `오늘 ${hm}` : `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+  }
+
+  function liveBarInner() {
+    const L = S.live || { state: 'off' };
+    const src = S.source || {};
+    const srcText = src.kind === 'bundled' ? `${fmtWhen(src.at)} 저장본` : `${fmtWhen(src.at)} 확인한 명단`;
+    let cls;
+    let text;
+    if (L.state === 'off') { cls = 'off'; text = `프로그램 명단 · ${srcText}`; }
+    else if (L.state === 'loading') { cls = 'loading'; text = '실시간 명단 확인 중…'; }
+    else if (L.state === 'ok') { cls = 'ok'; text = `실시간 명단 · ${fmtWhen(L.at)} 확인`; }
+    else { cls = 'fail'; text = `시트 연결 실패 · ${srcText}으로 표시 중`; }
+    const err = L.state === 'fail' && L.error ? `<small>${esc(L.error)}</small>` : '';
+    const btn = L.state === 'off' ? ''
+      : `<button class="px btn gray sm" type="button" data-action="refresh"${L.state === 'loading' ? ' disabled' : ''}>다시 확인</button>`;
+    return `<span class="px live-chip live-${cls}"><i class="live-dot" aria-hidden="true"></i><span class="live-text">${esc(text)}${err}</span></span>${btn}`;
+  }
+  const liveBar = () => `<div class="live-bar" id="live-bar" role="status" aria-live="polite">${liveBarInner()}</div>`;
+
+  function issuesBox() {
+    const list = (S.live && S.live.issues) || [];
+    if (!list.length) return '<div id="issues"></div>';
+    return `<div id="issues"><details class="issues"><summary>시트 명단 점검 ${list.length}건</summary>
+      <ul>${list.map((t) => `<li>${esc(t)}</li>`).join('')}</ul></details></div>`;
+  }
+
+  function updateLiveBar() {
+    const bar = document.getElementById('live-bar');
+    if (bar) bar.innerHTML = liveBarInner();
+    const iss = document.getElementById('issues');
+    if (iss) iss.outerHTML = issuesBox();
+  }
+
+  /* 시트에서 읽은 명단 중 확인이 필요한 것 (화면에는 수강 명렬의 이름이 나옴) */
+  function findIssues(parsed, data) {
+    const scheduled = new Set();
+    for (const d of data.schedule) for (const ps of Object.values(d.periods)) ps.forEach((p) => scheduled.add(p));
+    const issues = [];
+    const byStudent = new Map();
+    for (const [name, p] of Object.entries(parsed)) {
+      if (p.students.length && !scheduled.has(name)) issues.push(`'${name} 출석부': 일자별 시간표에 없는 프로그램 이름이라 표시되지 않아요`);
+      for (const sid of p.students) {
+        const real = data.students[sid];
+        const written = p.names[sid] || '';
+        let why = null;
+        if (!real) why = '3학년 수강 명렬에 없는 학번';
+        else if (written && written !== real) why = `수강 명렬에는 '${real}'`;
+        if (!why) continue;
+        const k = `${sid}\u0000${written}\u0000${why}`;
+        if (!byStudent.has(k)) byStudent.set(k, []);
+        byStudent.get(k).push(name);
+      }
+    }
+    byStudent.forEach((progs, k) => {
+      const [sid, written, why] = k.split('\u0000');
+      issues.push(`${sid} '${written}': ${why} (${progs.join(', ')})`);
+    });
+    return issues;
+  }
+
+  function applyProgramsChange() {
+    const key = S.teacher && S.teacher.key;
+    prepare(S.data);
+    if (key) S.teacher = D.byKey[key] || null;
+    if (S.teacher) {
+      const y = window.scrollY;
+      renderMain();
+      window.scrollTo(0, y);
+    } else {
+      updateLiveBar();
+    }
+  }
+
+  async function refreshLive() {
+    const data = S.data;
+    if (!data || !data.live || !data.live.url || S.liveBusy) return;
+    S.liveBusy = true;
+    S.lastLiveTry = Date.now();
+    S.live = { ...(S.live || {}), state: 'loading' };
+    updateLiveBar();
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 10000);
+      let res;
+      try {
+        res = await fetch(data.live.url, { cache: 'no-store', credentials: 'omit', signal: ctrl.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+      if (!res.ok) throw new Error(`시트 응답 오류 (${res.status})`);
+      if (!/text\/csv/i.test(res.headers.get('content-type') || '')) throw new Error('시트를 열 수 없어요. 공유 설정이 바뀌었는지 확인해 주세요.');
+      const parsed = window.ArcadeLive.parseRosterSheet(window.ArcadeLive.parseCSV(await res.text()), data.aliases);
+      const programs = {};
+      for (const [name, p] of Object.entries(parsed)) {
+        if (p.students.length) programs[name] = { students: p.students, leaders: p.leaders };
+      }
+      const count = Object.keys(programs).length;
+      const before = Object.keys(S.bundled || {}).length;
+      if (!count) throw new Error('시트에서 명단을 찾지 못했어요. 시트 형식을 확인해 주세요.');
+      if (before >= 4 && count < before / 2) throw new Error(`명단 수가 비정상이에요 (${before}개 → ${count}개). 시트 형식을 확인해 주세요.`);
+      if (S.data !== data) return; // 그사이 잠금 등
+      const at = Date.now();
+      const changed = JSON.stringify(programs) !== JSON.stringify(data.programs);
+      data.programs = programs;
+      S.source = { kind: 'live', at };
+      S.live = { state: 'ok', at, issues: findIssues(parsed, data) };
+      saveLiveCache(programs, at);
+      if (changed) applyProgramsChange();
+      else updateLiveBar();
+    } catch (e) {
+      if (S.data !== data) return;
+      let msg = e && e.message ? e.message : '알 수 없는 오류';
+      if (e && e.name === 'AbortError') msg = '시트 응답이 너무 늦어요.';
+      else if (e instanceof TypeError) msg = '시트에 연결할 수 없어요. 인터넷이나 시트 공유 설정을 확인해 주세요.';
+      S.live = { state: 'fail', error: msg, issues: (S.live && S.live.issues) || [] };
+      updateLiveBar();
+    } finally {
+      S.liveBusy = false;
+    }
   }
 
   const loading = document.createElement('div');
@@ -313,14 +472,26 @@
   async function tryUnlock(pw, silent) {
     showLoading(true);
     try {
-      const data = await decrypt(pw);
+      const { data, key } = await decrypt(pw);
       S.data = data;
+      S.key = key;
+      S.bundled = data.programs;
+      // 이 기기에 더 최근에 확인한 명단이 있으면 그걸로 먼저 보여주고, 실시간 명단은 뒤에서 확인
+      const cache = await loadLiveCache();
+      if (cache && cache.at > (data.generatedAtMs || 0)) {
+        data.programs = cache.programs;
+        S.source = { kind: 'cache', at: cache.at };
+      } else {
+        S.source = { kind: 'bundled', at: data.generatedAtMs || 0 };
+      }
+      S.live = { state: data.live && data.live.url ? 'loading' : 'off', issues: [] };
       prepare(data);
       store.set(KEYS.pw, pw);
       const saved = store.get(KEYS.teacher);
       S.teacher = saved && D.byKey[saved] ? D.byKey[saved] : null;
       S.date = defaultDate();
       render();
+      refreshLive();
     } catch (e) {
       store.del(KEYS.pw);
       renderLock(silent ? '' : '비밀번호가 틀렸어요! 다시 도전!');
@@ -339,6 +510,7 @@
     app.innerHTML = `
     <section class="screen">
       ${topbar()}
+      ${liveBar()}
       <div class="win px">
         <div class="win-title">${icon('people')}<span>캐릭터 선택</span></div>
         <div class="win-body">
@@ -388,6 +560,7 @@
     app.innerHTML = `
     <section class="screen">
       ${topbar()}
+      ${liveBar()}
       <header class="win px hud">
         <div class="win-body">
           <span class="px hud-av">${avatar(t.key, 6)}</span>
@@ -590,10 +763,16 @@
       store.del(KEYS.teacher);
       window.scrollTo(0, 0);
       render();
+    } else if (act === 'refresh') {
+      refreshLive();
     } else if (act === 'lock') {
       store.del(KEYS.pw);
       S.data = null;
       S.teacher = null;
+      S.key = null;
+      S.bundled = null;
+      S.source = null;
+      S.live = null;
       D = null;
       window.scrollTo(0, 0);
       render();
@@ -627,6 +806,11 @@
     e.preventDefault();
     const pw = e.target.querySelector('#pw').value;
     if (pw) tryUnlock(pw, false);
+  });
+
+  /* 켜 둔 화면으로 돌아왔을 때 5분 넘게 지났으면 명단 다시 확인 */
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && S.data && Date.now() - S.lastLiveTry > 5 * 60 * 1000) refreshLive();
   });
 
   /* ---------- 시작 ---------- */

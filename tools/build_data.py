@@ -255,32 +255,82 @@ def parse_program_schedule(wb):
     return schedule
 
 
-def parse_program_rosters(wb):
-    ws = wb["학생명단출석부"]
+def expand_title(title: str):
+    """'퍼스널컬러1,2,3' -> ['퍼스널컬러1', '퍼스널컬러2', '퍼스널컬러3']"""
+    t = norm_program(title).rstrip(",")
+    m = re.match(r"^(.*?)(\d+(?:,\d+)+)$", t)
+    if m:
+        return [m.group(1) + n for n in m.group(2).split(",") if n]
+    return [t] if t else []
+
+
+def to_sid(v):
+    try:
+        n = int(float(str(v).replace(" ", "")))
+    except (TypeError, ValueError):
+        return None
+    return n if 10000 <= n <= 99999 else None
+
+
+def parse_program_rows(rows):
+    """학생명단출석부 읽기. docs/assets/live.js 의 parseRosterSheet 와 같은 규칙이에요.
+    (한쪽을 고치면 다른 쪽도 같이 고쳐 주세요)"""
     programs = {}
-    current = None
-    for row in ws.iter_rows(values_only=True):
-        a = clean(row[0]) if row else ""
-        if a.endswith("출석부"):
-            current = norm_program(a[: -len("출석부")])
-            programs[current] = {"students": [], "leaders": []}
+    cur = []
+    cols = {"no": 0, "sid": 1, "name": 2}
+    for raw in rows:
+        cells = [clean(v) for v in raw]
+        first = next((c for c in cells[:5] if c), "")
+        compact = re.sub(r"\s+", "", first)
+        if compact.endswith("출석부"):
+            cur = expand_title(compact[: -len("출석부")])
+            for n in cur:
+                programs.setdefault(n, {"students": [], "leaders": [], "names": {}})
+            cols = {"no": 0, "sid": 1, "name": 2}
             continue
-        if current is None or len(row) < 3:
+        if not cur:
             continue
-        sid, name = row[1], clean(row[2])
-        try:
-            sid = int(sid)
-        except (TypeError, ValueError):
+        if "학번" in cells:
+            hi = cells.index("학번")
+            cols = {
+                "sid": hi,
+                "name": cells.index("이름") if "이름" in cells else hi + 1,
+                "no": cells.index("순번") if "순번" in cells else 0,
+            }
             continue
-        if sid < 10000:
+        get = lambda i: cells[i] if i < len(cells) else ""
+        sid = to_sid(get(cols["sid"]))
+        if sid is None:
             continue
-        entry = programs[current]
-        if a == "담당자":
-            entry["leaders"].append(sid)
-        if sid not in entry["students"]:
-            entry["students"].append(sid)
-        entry.setdefault("names", {})[str(sid)] = name
+        leader = re.sub(r"\s+", "", get(cols["no"])) == "담당자"
+        for n in cur:
+            p = programs[n]
+            if sid not in p["students"]:
+                p["students"].append(sid)
+            if leader and sid not in p["leaders"]:
+                p["leaders"].append(sid)
+            p["names"][str(sid)] = get(cols["name"])
     return programs
+
+
+def parse_program_rosters(wb):
+    return parse_program_rows(wb["학생명단출석부"].iter_rows(values_only=True))
+
+
+# ---------------------------------------------------------------- 실시간 시트 설정
+LIVE_CONFIG = Path(__file__).resolve().parent / "live_sheet.json"
+
+
+def load_live_config():
+    """tools/live_sheet.json (GitHub에 안 올라감) -> 웹앱이 읽을 시트 CSV 주소.
+    주소는 암호화된 데이터 안에만 들어가서 비밀번호를 아는 사람만 알 수 있어요."""
+    if not LIVE_CONFIG.exists():
+        return None
+    cfg = json.loads(LIVE_CONFIG.read_text(encoding="utf-8"))
+    sheet_id, gid = cfg.get("sheet_id"), cfg.get("gid")
+    if not sheet_id or gid in (None, ""):
+        sys.exit("[오류] tools/live_sheet.json 에 sheet_id 와 gid 가 있어야 해요")
+    return {"url": f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"}
 
 
 # ---------------------------------------------------------------- 암호화
@@ -328,10 +378,22 @@ def main():
     schedule = parse_program_schedule(pwb)
     programs = parse_program_rosters(pwb)
 
+    # 학번-이름 점검 (프로그램 명단의 이름 vs 수강 명렬의 이름)
+    name_issues = defaultdict(list)
+    for pname, prog in programs.items():
+        for sid, name in prog.get("names", {}).items():
+            real = students.get(int(sid))
+            if real is None:
+                name_issues[(int(sid), name, "3학년 수강 명렬에 없는 학번")].append(pname)
+            elif name and name != real:
+                name_issues[(int(sid), name, f"수강 명렬에는 '{real}'")].append(pname)
+
     # 프로그램 명단에만 있는 학생 이름도 보관
     for prog in programs.values():
         for sid, name in prog.pop("names", {}).items():
             students.setdefault(int(sid), name)
+
+    live = load_live_config()
 
     # 시간표에 나오는 프로그램 vs 명단
     scheduled = sorted({p for s in schedule for ps in s["periods"].values() for p in ps})
@@ -370,8 +432,12 @@ def main():
             "students": r["students"],
         }
 
+    now = dt.datetime.now()
     payload = {
-        "generatedAt": dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "generatedAt": now.strftime("%Y-%m-%d %H:%M"),
+        "generatedAtMs": int(now.timestamp() * 1000),
+        "live": live,
+        "aliases": PROGRAM_ALIASES,
         "pendingNote": PENDING_NOTE,
         "students": {str(k): v for k, v in sorted(students.items())},
         "rosters": roster_out,
@@ -395,10 +461,11 @@ def main():
         print("[확인] 시간표와 연결되지 않은 명렬:")
         for r in unlinked:
             print(f"   - {r['id']}_{r['subject']}{r['block']}{r['sub']}_{r['teacherStr']}_{r['room']} ({len(r['students'])}명)")
-    all_roster_ids = {sid for r in rosters for sid in r["students"]}
-    missing = sorted({sid for p in programs.values() for sid in p["students"] if sid not in all_roster_ids})
-    if missing:
-        print(f"[확인] 프로그램 명단에는 있지만 3학년 수강 명렬 어디에도 없는 학번: {', '.join(map(str, missing))}")
+    if name_issues:
+        print("[확인] 학번과 이름이 안 맞는 학생 (화면에는 수강 명렬의 이름이 나와요):")
+        for (sid, name, why), progs in sorted(name_issues.items()):
+            print(f"   - {sid} '{name}': {why} ({', '.join(progs)})")
+    print(f"실시간 명단: {'구글 시트 연결됨 (tools/live_sheet.json)' if live else '사용 안 함 (저장된 명단만 표시)'}")
     if problems:
         print("[확인] 시간표 연결 문제:")
         for p in problems:

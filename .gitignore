@@ -8,6 +8,9 @@
 # 검증용 평문 데이터 (build_data.py --dump-json)
 *.json
 
+# 실시간 구글 시트 주소 (공개되면 누구나 학생 명단을 볼 수 있어요)
+tools/live_sheet.json
+
 # 로컬 도구
 __pycache__/
 .claude/
