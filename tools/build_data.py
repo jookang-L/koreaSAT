@@ -17,12 +17,15 @@ from __future__ import annotations
 
 import argparse
 import base64
+import csv
 import getpass
 import datetime as dt
+import io
 import json
 import os
 import re
 import sys
+import urllib.request
 from collections import defaultdict
 from pathlib import Path
 
@@ -222,26 +225,30 @@ def norm_program(name: str) -> str:
     return n
 
 
-def parse_program_schedule(wb):
-    ws = wb["일자별 수업시간표"]
-    rows = list(ws.iter_rows(values_only=True))
-    header = [clean(v) for v in rows[0]]
+def parse_schedule_rows(rows):
+    """일자별 수업시간표 읽기. docs/assets/live.js 의 parseScheduleSheet 와 같은 규칙이에요.
+    (한쪽을 고치면 다른 쪽도 같이 고쳐 주세요)"""
     pcols = {}
-    for ci, h in enumerate(header):
-        m = re.match(r"(\d+)\s*교시", h)
-        if m:
-            pcols[ci] = int(m.group(1))
     schedule = []
-    for row in rows[1:]:
-        label = clean(row[0])
+    for raw in rows:
+        cells = [clean(v) for v in raw]
+        if not pcols:  # '1교시'… 가 적힌 머리글 줄 찾기
+            for ci, h in enumerate(cells):
+                m = re.match(r"(\d+)\s*교시", h)
+                if m:
+                    pcols[ci] = int(m.group(1))
+            continue
+        label = cells[0] if cells else ""
         m = DATE_RE.search(label)
         if not m:
             continue
-        month, day = int(m.group(1)), int(m.group(2))
-        date = dt.date(YEAR, month, day)
+        try:
+            date = dt.date(YEAR, int(m.group(1)), int(m.group(2)))
+        except ValueError:  # 없는 날짜
+            continue
         periods = {}
         for ci, p in pcols.items():
-            v = clean(row[ci]) if ci < len(row) else ""
+            v = cells[ci] if ci < len(cells) else ""
             progs = [norm_program(x) for x in v.split("\n") if x.strip()]
             if progs:
                 periods[str(p)] = progs
@@ -253,6 +260,10 @@ def parse_program_schedule(wb):
         })
     schedule.sort(key=lambda s: s["date"])
     return schedule
+
+
+def parse_program_schedule(wb):
+    return parse_schedule_rows(wb["일자별 수업시간표"].iter_rows(values_only=True))
 
 
 def expand_title(title: str):
@@ -323,14 +334,44 @@ LIVE_CONFIG = Path(__file__).resolve().parent / "live_sheet.json"
 
 def load_live_config():
     """tools/live_sheet.json (GitHub에 안 올라감) -> 웹앱이 읽을 시트 CSV 주소.
-    주소는 암호화된 데이터 안에만 들어가서 비밀번호를 아는 사람만 알 수 있어요."""
+    주소는 암호화된 데이터 안에만 들어가서 비밀번호를 아는 사람만 알 수 있어요.
+    gid = 학생명단출석부 탭, schedule_gid = 일자별 수업시간표 탭(없으면 시간표는 실시간 아님)."""
     if not LIVE_CONFIG.exists():
         return None
     cfg = json.loads(LIVE_CONFIG.read_text(encoding="utf-8"))
     sheet_id, gid = cfg.get("sheet_id"), cfg.get("gid")
     if not sheet_id or gid in (None, ""):
         sys.exit("[오류] tools/live_sheet.json 에 sheet_id 와 gid 가 있어야 해요")
-    return {"url": f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"}
+    csv_url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid="
+    live = {"url": f"{csv_url}{gid}"}
+    if cfg.get("schedule_gid") not in (None, ""):
+        live["scheduleUrl"] = f"{csv_url}{cfg['schedule_gid']}"
+    return live
+
+
+def fetch_csv(url: str):
+    with urllib.request.urlopen(url, timeout=20) as res:
+        if "text/csv" not in (res.headers.get("content-type") or ""):
+            raise ValueError("CSV가 아닌 응답이에요 (공유 설정 확인)")
+        return list(csv.reader(io.StringIO(res.read().decode("utf-8-sig"), newline="")))
+
+
+def read_live(live: dict, schedule, programs):
+    """올리는 저장본도 지금 시트 내용으로 만든다. 못 읽으면 로컬 엑셀 내용을 그대로 쓴다."""
+    try:
+        new_programs = parse_program_rows(fetch_csv(live["url"]))
+        if not any(p["students"] for p in new_programs.values()):
+            raise ValueError("명단 탭에서 명단을 찾지 못했어요")
+        new_schedule = schedule
+        if live.get("scheduleUrl"):
+            new_schedule = parse_schedule_rows(fetch_csv(live["scheduleUrl"]))
+            if not any(s["periods"] for s in new_schedule):
+                raise ValueError("시간표 탭에서 일정을 찾지 못했어요")
+    except (OSError, ValueError) as e:
+        print(f"[확인] 구글 시트를 못 읽어서 로컬 엑셀로 저장본을 만들어요: {e}")
+        return schedule, programs
+    print("· 프로그램 시간표·명단 저장본: 지금 구글 시트 내용으로 만들어요")
+    return new_schedule, new_programs
 
 
 # ---------------------------------------------------------------- 암호화
@@ -377,6 +418,9 @@ def main():
     pwb = openpyxl.load_workbook(program_path, data_only=True)
     schedule = parse_program_schedule(pwb)
     programs = parse_program_rosters(pwb)
+    live = load_live_config()
+    if live:
+        schedule, programs = read_live(live, schedule, programs)
 
     # 학번-이름 점검 (프로그램 명단의 이름 vs 수강 명렬의 이름)
     name_issues = defaultdict(list)
@@ -392,8 +436,6 @@ def main():
     for prog in programs.values():
         for sid, name in prog.pop("names", {}).items():
             students.setdefault(int(sid), name)
-
-    live = load_live_config()
 
     # 시간표에 나오는 프로그램 vs 명단
     scheduled = sorted({p for s in schedule for ps in s["periods"].values() for p in ps})
@@ -437,6 +479,7 @@ def main():
         "generatedAt": now.strftime("%Y-%m-%d %H:%M"),
         "generatedAtMs": int(now.timestamp() * 1000),
         "live": live,
+        "year": YEAR,
         "aliases": PROGRAM_ALIASES,
         "pendingNote": PENDING_NOTE,
         "students": {str(k): v for k, v in sorted(students.items())},
@@ -466,6 +509,7 @@ def main():
         for (sid, name, why), progs in sorted(name_issues.items()):
             print(f"   - {sid} '{name}': {why} ({', '.join(progs)})")
     print(f"실시간 명단: {'구글 시트 연결됨 (tools/live_sheet.json)' if live else '사용 안 함 (저장된 명단만 표시)'}")
+    print(f"실시간 시간표: {'구글 시트 연결됨' if live and live.get('scheduleUrl') else '사용 안 함 (저장된 시간표만 표시)'}")
     if problems:
         print("[확인] 시간표 연결 문제:")
         for p in problems:

@@ -147,11 +147,11 @@
     return { data: JSON.parse(new TextDecoder().decode(plain)), key };
   }
 
-  /* 실시간 명단 저장본: 이 기기에서 마지막으로 성공한 명단을 같은 비밀번호로 암호화해 보관 */
-  async function saveLiveCache(programs, at) {
+  /* 실시간 저장본: 이 기기에서 마지막으로 성공한 명단·시간표를 같은 비밀번호로 암호화해 보관 */
+  async function saveLiveCache(programs, schedule, at) {
     try {
       const iv = crypto.getRandomValues(new Uint8Array(12));
-      const body = new TextEncoder().encode(JSON.stringify({ programs, at }));
+      const body = new TextEncoder().encode(JSON.stringify({ programs, schedule, at }));
       const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, S.key, body));
       store.set(KEYS.live, JSON.stringify({ salt: window.ARCADE_DATA.salt, iv: toB64(iv), ct: toB64(ct) }));
     } catch (e) { /* 저장 실패는 무시 */ }
@@ -177,8 +177,8 @@
     only: store.get(KEYS.only) === '1',
     scrollTo: null,
     key: null,          // 암호 키 (저장본 암호화에 사용)
-    bundled: null,      // GitHub에 올라간 프로그램 명단
-    source: null,       // 지금 보여주는 명단: { kind: 'bundled' | 'cache' | 'live', at }
+    bundled: null,      // GitHub에 올라간 { programs, schedule }
+    source: null,       // 지금 보여주는 명단·시간표: { kind: 'bundled' | 'cache' | 'live', at }
     live: null,         // 실시간 상태: { state: 'off' | 'loading' | 'ok' | 'fail', at, error, issues }
     liveBusy: false,
     lastLiveTry: 0,
@@ -310,7 +310,7 @@
     return `<footer class="foot">데이터 기준 ${esc(S.data.generatedAt)}${issuesBox()}</footer>`;
   }
 
-  /* ---------- 실시간 명단 (구글 시트 '학생명단출석부') ---------- */
+  /* ---------- 실시간 반영 (구글 시트 '학생명단출석부' + '일자별 수업시간표') ---------- */
   function fmtWhen(ms) {
     if (!ms) return '';
     const d = new Date(ms);
@@ -321,13 +321,13 @@
   function liveBarInner() {
     const L = S.live || { state: 'off' };
     const src = S.source || {};
-    const srcText = src.kind === 'bundled' ? `${fmtWhen(src.at)} 저장본` : `${fmtWhen(src.at)} 확인한 명단`;
+    const srcText = src.kind === 'bundled' ? `${fmtWhen(src.at)} 저장본` : `${fmtWhen(src.at)} 확인한 자료`;
     let cls;
     let text;
-    if (L.state === 'off') { cls = 'off'; text = `프로그램 명단 · ${srcText}`; }
-    else if (L.state === 'loading') { cls = 'loading'; text = '실시간 명단 확인 중…'; }
-    else if (L.state === 'ok') { cls = 'ok'; text = `실시간 명단 · ${fmtWhen(L.at)} 확인`; }
-    else { cls = 'fail'; text = `시트 연결 실패 · ${srcText}으로 표시 중`; }
+    if (L.state === 'off') { cls = 'off'; text = `프로그램 자료 · ${srcText}`; }
+    else if (L.state === 'loading') { cls = 'loading'; text = '구글 시트 확인 중…'; }
+    else if (L.state === 'ok') { cls = 'ok'; text = `실시간 반영 · ${fmtWhen(L.at)} 확인`; }
+    else { cls = 'fail'; text = `시트 연결 실패 · ${srcText}${src.kind === 'bundled' ? '으로' : '로'} 표시 중`; }
     const err = L.state === 'fail' && L.error ? `<small>${esc(L.error)}</small>` : '';
     const btn = L.state === 'off' ? ''
       : `<button class="px btn gray sm" type="button" data-action="refresh"${L.state === 'loading' ? ' disabled' : ''}>다시 확인</button>`;
@@ -338,7 +338,7 @@
   function issuesBox() {
     const list = (S.live && S.live.issues) || [];
     if (!list.length) return '<div id="issues"></div>';
-    return `<div id="issues"><details class="issues"><summary>시트 명단 점검 ${list.length}건</summary>
+    return `<div id="issues"><details class="issues"><summary>시트 점검 ${list.length}건</summary>
       <ul>${list.map((t) => `<li>${esc(t)}</li>`).join('')}</ul></details></div>`;
   }
 
@@ -376,9 +376,10 @@
     return issues;
   }
 
-  function applyProgramsChange() {
+  function applyDataChange() {
     const key = S.teacher && S.teacher.key;
     prepare(S.data);
+    if (!D.dates.some((d) => d.date === S.date)) S.date = defaultDate(); // 보던 날짜가 시간표에서 빠진 경우
     if (key) S.teacher = D.byKey[key] || null;
     if (S.teacher) {
       const y = window.scrollY;
@@ -389,6 +390,45 @@
     }
   }
 
+  async function fetchSheet(url) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10000);
+    try {
+      const res = await fetch(url, { cache: 'no-store', credentials: 'omit', signal: ctrl.signal });
+      if (!res.ok) throw new Error(`시트 응답 오류 (${res.status})`);
+      if (!/text\/csv/i.test(res.headers.get('content-type') || '')) throw new Error('시트를 열 수 없어요. 공유 설정이 바뀌었는지 확인해 주세요.');
+      return window.ArcadeLive.parseCSV(await res.text());
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /* 읽은 명단 탭 -> 프로그램 명단. 이상하면 오류를 내서 지금 화면을 그대로 둠 */
+  function readPrograms(rows, data) {
+    const parsed = window.ArcadeLive.parseRosterSheet(rows, data.aliases);
+    const programs = {};
+    for (const [name, p] of Object.entries(parsed)) {
+      if (p.students.length) programs[name] = { students: p.students, leaders: p.leaders };
+    }
+    const count = Object.keys(programs).length;
+    const before = Object.keys(S.bundled.programs || {}).length;
+    if (!count) throw new Error('시트에서 명단을 찾지 못했어요. 시트 형식을 확인해 주세요.');
+    if (before >= 4 && count < before / 2) throw new Error(`명단 수가 비정상이에요 (${before}개 → ${count}개). 시트 형식을 확인해 주세요.`);
+    return { parsed, programs };
+  }
+
+  /* 읽은 시간표 탭 -> 일정. 날짜나 칸이 절반 아래로 줄면 잘못 읽은 것으로 봄 */
+  function readSchedule(rows, data) {
+    const schedule = window.ArcadeLive.parseScheduleSheet(rows, data.aliases, data.year);
+    const entries = (list) => list.reduce((n, d) => n + Object.values(d.periods).reduce((m, ps) => m + ps.length, 0), 0);
+    const before = S.bundled.schedule || [];
+    if (!entries(schedule)) throw new Error('시트에서 시간표를 찾지 못했어요. 시간표 탭 형식을 확인해 주세요.');
+    if (schedule.length < before.length / 2 || entries(schedule) < entries(before) / 2) {
+      throw new Error('시간표가 갑자기 많이 줄었어요. 시간표 탭을 확인해 주세요.');
+    }
+    return schedule;
+  }
+
   async function refreshLive() {
     const data = S.data;
     if (!data || !data.live || !data.live.url || S.liveBusy) return;
@@ -397,33 +437,20 @@
     S.live = { ...(S.live || {}), state: 'loading' };
     updateLiveBar();
     try {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 10000);
-      let res;
-      try {
-        res = await fetch(data.live.url, { cache: 'no-store', credentials: 'omit', signal: ctrl.signal });
-      } finally {
-        clearTimeout(timer);
-      }
-      if (!res.ok) throw new Error(`시트 응답 오류 (${res.status})`);
-      if (!/text\/csv/i.test(res.headers.get('content-type') || '')) throw new Error('시트를 열 수 없어요. 공유 설정이 바뀌었는지 확인해 주세요.');
-      const parsed = window.ArcadeLive.parseRosterSheet(window.ArcadeLive.parseCSV(await res.text()), data.aliases);
-      const programs = {};
-      for (const [name, p] of Object.entries(parsed)) {
-        if (p.students.length) programs[name] = { students: p.students, leaders: p.leaders };
-      }
-      const count = Object.keys(programs).length;
-      const before = Object.keys(S.bundled || {}).length;
-      if (!count) throw new Error('시트에서 명단을 찾지 못했어요. 시트 형식을 확인해 주세요.');
-      if (before >= 4 && count < before / 2) throw new Error(`명단 수가 비정상이에요 (${before}개 → ${count}개). 시트 형식을 확인해 주세요.`);
+      // 두 탭을 동시에 읽고, 둘 다 정상일 때만 화면에 반영
+      const { url, scheduleUrl } = data.live;
+      const [rosterRows, scheduleRows] = await Promise.all([fetchSheet(url), scheduleUrl ? fetchSheet(scheduleUrl) : null]);
       if (S.data !== data) return; // 그사이 잠금 등
+      const { parsed, programs } = readPrograms(rosterRows, data);
+      const schedule = scheduleRows ? readSchedule(scheduleRows, data) : data.schedule;
       const at = Date.now();
-      const changed = JSON.stringify(programs) !== JSON.stringify(data.programs);
+      const changed = JSON.stringify([programs, schedule]) !== JSON.stringify([data.programs, data.schedule]);
       data.programs = programs;
+      data.schedule = schedule;
       S.source = { kind: 'live', at };
       S.live = { state: 'ok', at, issues: findIssues(parsed, data) };
-      saveLiveCache(programs, at);
-      if (changed) applyProgramsChange();
+      saveLiveCache(programs, schedule, at);
+      if (changed) applyDataChange();
       else updateLiveBar();
     } catch (e) {
       if (S.data !== data) return;
@@ -475,11 +502,12 @@
       const { data, key } = await decrypt(pw);
       S.data = data;
       S.key = key;
-      S.bundled = data.programs;
-      // 이 기기에 더 최근에 확인한 명단이 있으면 그걸로 먼저 보여주고, 실시간 명단은 뒤에서 확인
+      S.bundled = { programs: data.programs, schedule: data.schedule };
+      // 이 기기에 더 최근에 확인한 자료가 있으면 그걸로 먼저 보여주고, 구글 시트는 뒤에서 확인
       const cache = await loadLiveCache();
       if (cache && cache.at > (data.generatedAtMs || 0)) {
         data.programs = cache.programs;
+        if (cache.schedule) data.schedule = cache.schedule;
         S.source = { kind: 'cache', at: cache.at };
       } else {
         S.source = { kind: 'bundled', at: data.generatedAtMs || 0 };
@@ -808,7 +836,7 @@
     if (pw) tryUnlock(pw, false);
   });
 
-  /* 켜 둔 화면으로 돌아왔을 때 5분 넘게 지났으면 명단 다시 확인 */
+  /* 켜 둔 화면으로 돌아왔을 때 5분 넘게 지났으면 시트 다시 확인 */
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && S.data && Date.now() - S.lastLiveTry > 5 * 60 * 1000) refreshLive();
   });

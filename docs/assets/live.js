@@ -1,9 +1,9 @@
 /* ============================================================
-   출결 아케이드 — 구글 시트 '학생명단출석부' 읽기 규칙
-   tools/build_data.py 의 parse_program_rows 와 같은 규칙입니다.
+   출결 아케이드 — 구글 시트 읽기 규칙 ('학생명단출석부', '일자별 수업시간표')
+   tools/build_data.py 의 parse_program_rows, parse_schedule_rows 와 같은 규칙입니다.
    (한쪽을 고치면 다른 쪽도 같이 고쳐 주세요)
 
-   시트 형식
+   '학생명단출석부' 형식
      암벽등반 출석부          ← A~E열 중 첫 칸: "프로그램이름 출석부"
      순번 | 학번 | 이름       ← 머리글 (학번·이름 칸 위치를 여기서 찾음)
      담당자 | 30921 | 이다온  ← 순번 자리에 '담당자'면 담당 학생
@@ -101,7 +101,42 @@
     return programs;
   }
 
-  const api = { parseCSV, parseRosterSheet, expandTitle, norm };
+  /* '일자별 수업시간표' -> [{ date, label, dow(1=월…7=일), periods: { '1': [프로그램] } }]
+     머리글('1교시'…) 줄 아래에서, A열에 'N월 N일'이 있는 줄만 읽습니다.
+     한 칸에 프로그램이 여러 개면 줄바꿈으로 구분합니다.
+     tools/build_data.py 의 parse_schedule_rows 와 같은 규칙입니다. */
+  function parseScheduleSheet(rows, aliases, year) {
+    const clean = (v) => String(v == null ? '' : v).replace(/_x000D_/g, '').replace(/\r/g, '').trim();
+    const pcols = [];
+    const schedule = [];
+    for (const raw of rows) {
+      const cells = raw.map(clean);
+      if (!pcols.length) {
+        cells.forEach((c, i) => {
+          const m = c.match(/^(\d+)\s*교시/);
+          if (m) pcols.push([i, Number(m[1])]);
+        });
+        continue;
+      }
+      const label = cells[0] || '';
+      const m = label.match(/(\d+)\s*월\s*(\d+)\s*일/);
+      if (!m) continue;
+      const month = Number(m[1]);
+      const day = Number(m[2]);
+      const d = new Date(year, month - 1, day);
+      if (d.getMonth() !== month - 1 || d.getDate() !== day) continue; // 없는 날짜
+      const periods = {};
+      for (const [i, p] of pcols) {
+        const progs = (cells[i] || '').split('\n').filter((x) => x.trim()).map((x) => norm(x, aliases));
+        if (progs.length) periods[p] = progs;
+      }
+      const two = (n) => String(n).padStart(2, '0');
+      schedule.push({ date: `${year}-${two(month)}-${two(day)}`, label, dow: d.getDay() || 7, periods });
+    }
+    return schedule.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  }
+
+  const api = { parseCSV, parseRosterSheet, parseScheduleSheet, expandTitle, norm };
   root.ArcadeLive = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);
